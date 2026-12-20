@@ -60,9 +60,12 @@ The script prints the certificate hash, target directory, and verification detai
 [+] Certificate: 9a5ba575.0
 ```
 
+![Script installing the CA and Android Trusted credentials showing PortSwigger CA as a system certificate](.assets/image.png)
+
 ## Notes
 
 - The installation uses temporary mounts and is lost after a reboot.
 - On Android 14 and newer the active store is `/apex/com.android.conscrypt/cacerts`.
 - On older Android versions the active store is `/system/etc/security/cacerts`.
 - Restart already running apps if they still do not trust the new certificate. Newly launched apps inherit the updated mount namespace from Zygote.
+- Chrome 115 and newer on Android uses the Chrome Certificate Verifier with the Chrome Root Store. It reads locally trusted certificates only from Android's user-added store (`user:` aliases). A CA installed only in the system store is trusted by Android apps and WebView, but Chrome ignores it and reports `ERR_CERT_AUTHORITY_INVALID`. To intercept Chrome, also install the CA under User credentials in Android Settings. Burp can be running correctly while Chrome still rejects the certificate for this reason.

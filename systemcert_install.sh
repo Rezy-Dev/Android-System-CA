@@ -253,38 +253,65 @@ else
     SOURCE_DIR="$SYSTEM_CACERTS"
 fi
 
-# Back up the certificates currently in use (outside the directory that
-# will be hidden by the tmpfs mount).
-echo "Backing up certificates from $SOURCE_DIR..."
-rm -rf "$BACKUP_DIR"
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
-cp -a "$SOURCE_DIR"/. "$BACKUP_DIR"/
+mount_fs_type() {
+    awk -v p="$1" '$5 == p {
+        for (i = 1; i <= NF; i++) {
+            if ($i == "-") {
+                print $(i + 1)
+                exit
+            }
+        }
+    }' /proc/self/mountinfo 2>/dev/null
+}
 
-if [ -z "$(ls -A "$BACKUP_DIR")" ]; then
-    echo "Certificate backup failed (backup directory is empty)" >&2
-    exit 1
+# Reuse an existing writable overlay instead of stacking a new tmpfs mount
+# on every run. Mounts can propagate through shared mount namespaces, so
+# remounting repeatedly would leave many layers behind.
+OVERLAY_ACTIVE=0
+if [ "$(mount_fs_type "$SYSTEM_CACERTS")" = "tmpfs" ]; then
+    OVERLAY_ACTIVE=1
 fi
 
-# Mount a writable in-memory filesystem over the system cert directory.
-echo "Mounting writable certificate store..."
-mount -t tmpfs -o mode=755 tmpfs "$SYSTEM_CACERTS"
+if [ "$OVERLAY_ACTIVE" -eq 0 ]; then
+    # Back up the certificates currently in use (outside the directory that
+    # will be hidden by the tmpfs mount).
+    echo "Backing up certificates from $SOURCE_DIR..."
+    rm -rf "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR"
+    chmod 700 "$BACKUP_DIR"
+    cp -a "$SOURCE_DIR"/. "$BACKUP_DIR"/
 
-echo "Restoring certificates and installing $CERT_NAME..."
-cp -a "$BACKUP_DIR"/. "$SYSTEM_CACERTS"/
+    if [ -z "$(ls -A "$BACKUP_DIR")" ]; then
+        echo "Certificate backup failed (backup directory is empty)" >&2
+        exit 1
+    fi
+
+    # Mount a writable in-memory filesystem over the system cert directory.
+    echo "Mounting writable certificate store..."
+    mount -t tmpfs -o mode=755 tmpfs "$SYSTEM_CACERTS"
+
+    echo "Restoring certificates and installing $CERT_NAME..."
+    cp -a "$BACKUP_DIR"/. "$SYSTEM_CACERTS"/
+else
+    echo "Reusing existing writable certificate store overlay..."
+    echo "Installing $CERT_NAME..."
+fi
+
 cp "$CERT_FILE" "$SYSTEM_CACERTS/$CERT_NAME"
 
 # Match the ownership, permissions, and SELinux label of system certs.
 chown root:root "$SYSTEM_CACERTS" "$SYSTEM_CACERTS"/*
 chmod 755 "$SYSTEM_CACERTS"
 chmod 644 "$SYSTEM_CACERTS"/*
-chcon u:object_r:system_file:s0 "$SYSTEM_CACERTS"
-chcon u:object_r:system_file:s0 "$SYSTEM_CACERTS"/*
+if ! chcon u:object_r:system_security_cacerts_file:s0 \
+    "$SYSTEM_CACERTS" "$SYSTEM_CACERTS"/* 2>/dev/null; then
+    chcon u:object_r:system_file:s0 "$SYSTEM_CACERTS" "$SYSTEM_CACERTS"/*
+fi
 
 # Android 14+ reads system CAs from the Conscrypt APEX, which lives in
 # per-process mount namespaces. Bind our updated cert store over it in
-# this namespace and in every existing process mount namespace (including
-# Zygote, so newly launched apps inherit it).
+# every existing process mount namespace (including Zygote, so newly
+# launched apps inherit it). Skip namespaces that are already injected.
 if [ "$HAS_APEX" -eq 1 ]; then
     echo "Injecting certificate store into mount namespaces..."
     command -v nsenter >/dev/null 2>&1 || {
@@ -292,30 +319,41 @@ if [ "$HAS_APEX" -eq 1 ]; then
         exit 1
     }
 
-    mount --bind "$SYSTEM_CACERTS" "$APEX_CACERTS"
-
-    SEEN_NS=" $(readlink /proc/self/ns/mnt) "
+    SEEN_NS=" "
     INJECTED=0
 
-    for proc_dir in /proc/[0-9]*; do
-        ns="$(readlink "$proc_dir/ns/mnt" 2>/dev/null || true)"
-        [ -n "$ns" ] || continue
-        pid="${proc_dir#/proc/}"
+    inject_pid() {
+        pid="$1"
+        ns="$(readlink "/proc/$pid/ns/mnt" 2>/dev/null || true)"
+        [ -n "$ns" ] || return 0
 
         case "$SEEN_NS" in
-            *" $ns "*) continue ;;
+            *" $ns "*) return 0 ;;
         esac
         SEEN_NS="$SEEN_NS$ns "
 
-        if nsenter --mount="$proc_dir/ns/mnt" -- \
+        # The bind mount is already active when both paths resolve to the
+        # same filesystem (our tmpfs overlay).
+        if nsenter --mount="/proc/$pid/ns/mnt" -- sh -c \
+            '[ "$(stat -c %d /system/etc/security/cacerts 2>/dev/null)" = "$(stat -c %d /apex/com.android.conscrypt/cacerts 2>/dev/null)" ]' \
+            2>/dev/null; then
+            return 0
+        fi
+
+        if nsenter --mount="/proc/$pid/ns/mnt" -- \
             test -d "$APEX_CACERTS" 2>/dev/null; then
-            if nsenter --mount="$proc_dir/ns/mnt" -- \
+            if nsenter --mount="/proc/$pid/ns/mnt" -- \
                 mount --bind "$SYSTEM_CACERTS" "$APEX_CACERTS" 2>/dev/null; then
                 INJECTED=$((INJECTED + 1))
             else
                 echo "Warning: could not inject mount namespace of PID $pid" >&2
             fi
         fi
+    }
+
+    inject_pid "$$"
+    for proc_dir in /proc/[0-9]*; do
+        inject_pid "${proc_dir#/proc/}"
     done
 
     echo "Injected into $INJECTED process mount namespace(s)"
