@@ -135,6 +135,8 @@ HASH="$(openssl x509 \
 CERT_NAME="${HASH}.0"
 
 cp "$TMP_DIR/cert.pem" "$TMP_DIR/$CERT_NAME"
+openssl x509 -in "$TMP_DIR/cert.pem" -outform DER \
+    -out "$TMP_DIR/$CERT_NAME.der"
 
 log "Certificate hash: $HASH"
 
@@ -222,6 +224,8 @@ run_root "rm -rf '$REMOTE_DIR'" || die "Failed to clean remote directory"
 adb shell mkdir -p "$REMOTE_DIR" || die "Failed to create remote directory"
 adb push "$TMP_DIR/$CERT_NAME" "${REMOTE_DIR}/${CERT_NAME}" >/dev/null \
     || die "Failed to push certificate"
+adb push "$TMP_DIR/$CERT_NAME.der" "${REMOTE_DIR}/${CERT_NAME}.der" >/dev/null \
+    || die "Failed to push DER certificate"
 
 DEVICE_SCRIPT="$TMP_DIR/install_on_device.sh"
 
@@ -232,12 +236,17 @@ set -eu
 CERT_NAME="$1"
 REMOTE_DIR="/data/local/tmp/systemcert"
 CERT_FILE="$REMOTE_DIR/$CERT_NAME"
+USER_CERT_FILE="$REMOTE_DIR/$CERT_NAME.der"
 SYSTEM_CACERTS="/system/etc/security/cacerts"
 APEX_CACERTS="/apex/com.android.conscrypt/cacerts"
 BACKUP_DIR="$REMOTE_DIR/backup"
 
 [ -f "$CERT_FILE" ] || {
     echo "Certificate file not found: $CERT_FILE" >&2
+    exit 1
+}
+[ -f "$USER_CERT_FILE" ] || {
+    echo "DER certificate file not found: $USER_CERT_FILE" >&2
     exit 1
 }
 [ -d "$SYSTEM_CACERTS" ] || {
@@ -382,6 +391,52 @@ if [ "$HAS_APEX" -eq 1 ]; then
     done
 fi
 
+# Install the certificate into Android's user CA store for every profile.
+install_user_ca() {
+    user_dir="$1"
+    user_ca_dir="$user_dir/cacerts-added"
+    user_ca_file="$user_ca_dir/$CERT_NAME"
+
+    mkdir -p "$user_ca_dir" || return 1
+    cp "$USER_CERT_FILE" "$user_ca_file" || return 1
+    chown system:system "$user_ca_dir" "$user_ca_file" || return 1
+    chmod 755 "$user_ca_dir"
+    chmod 644 "$user_ca_file"
+
+    if ! { command -v restorecon >/dev/null 2>&1 &&
+        restorecon "$user_ca_dir" "$user_ca_file" >/dev/null 2>&1; }; then
+        chcon u:object_r:misc_user_data_file:s0 \
+            "$user_ca_dir" "$user_ca_file" 2>/dev/null || true
+    fi
+
+    [ -f "$user_ca_file" ]
+}
+
+echo "Installing certificate into user CA store..."
+USER_INSTALLED=0
+
+for user_dir in /data/misc/user/[0-9]*; do
+    [ -d "$user_dir" ] || continue
+    if install_user_ca "$user_dir"; then
+        USER_INSTALLED=$((USER_INSTALLED + 1))
+    else
+        echo "Warning: failed to install user CA in $user_dir" >&2
+    fi
+done
+
+if [ "$USER_INSTALLED" -eq 0 ]; then
+    CURRENT_USER="$(am get-current-user 2>/dev/null | tr -d '\r' || true)"
+    case "$CURRENT_USER" in
+        ''|*[!0-9]*) CURRENT_USER=0 ;;
+    esac
+    install_user_ca "/data/misc/user/$CURRENT_USER" || {
+        echo "Failed to install user CA certificate" >&2
+        exit 1
+    }
+    USER_INSTALLED=1
+fi
+
+echo "Installed user CA certificate for $USER_INSTALLED user profile(s)"
 echo "Device-side certificate installation complete."
 DEVICE_SCRIPT_EOF
 
@@ -401,7 +456,9 @@ log "Verifying installation..."
 run_root "test -f '${TARGET}/${CERT_NAME}' && ls -lZ '${TARGET}/${CERT_NAME}'" \
     || die "Certificate verification failed"
 
-log "System CA certificate successfully installed!"
+log "System and user CA certificates successfully installed!"
 log "Certificate: ${CERT_NAME}"
-log "Location: ${TARGET}"
-warn "The tmpfs overlay is temporary and will be lost after a reboot."
+log "System location: ${TARGET}"
+log "User location: /data/misc/user/<id>/cacerts-added/${CERT_NAME}"
+log "The user CA certificate persists across reboots."
+warn "The tmpfs system overlay is temporary and will be lost after a reboot."
