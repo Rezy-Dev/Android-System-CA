@@ -4,14 +4,16 @@ set -Eeuo pipefail
 
 # ============================================================
 # Android System CA Certificate Installer
-# Usage: ./systemcert_install.sh --file=/path/to/cacert.der
+# Usage: ./systemcert_install.sh [--proxy=http://ip:port]
 # ============================================================
 
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly REMOTE_DIR="/data/local/tmp/systemcert"
 readonly SYSTEM_CACERTS="/system/etc/security/cacerts"
 readonly APEX_CACERTS="/apex/com.android.conscrypt/cacerts"
+readonly DEFAULT_PROXY="http://127.0.0.1:8080"
 
+PROXY_URL="$DEFAULT_PROXY"
 CERT_FILE=""
 ROOT_MODE=""
 
@@ -24,11 +26,16 @@ die()  { printf '\033[1;31m[-]\033[0m %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
 Usage:
-  ${SCRIPT_NAME} --file=/path/to/cacert.der
+  ${SCRIPT_NAME} [--proxy=http://ip:port]
 
 Options:
-  --file=PATH    DER (or PEM) certificate file
+  --proxy=URL    Proxy URL to fetch the CA certificate from
+                 (default: ${DEFAULT_PROXY})
   --help         Show this help
+
+The script automatically fetches cacert.der from the proxy. By default it
+uses http://burp/cert through the proxy and falls back to /cacert.der or
+/cert directly on the proxy URL.
 
 EOF
     exit 0
@@ -38,8 +45,8 @@ EOF
 
 for arg in "$@"; do
     case "$arg" in
-        --file=*)
-            CERT_FILE="${arg#*=}"
+        --proxy=*)
+            PROXY_URL="${arg#*=}"
             ;;
         --help|-h)
             usage
@@ -50,24 +57,73 @@ for arg in "$@"; do
     esac
 done
 
-[[ -n "$CERT_FILE" ]] || die "Missing --file argument"
-[[ -f "$CERT_FILE" ]] || die "Certificate not found: $CERT_FILE"
+[[ -n "$PROXY_URL" ]] || die "Missing --proxy argument"
+if [[ "$PROXY_URL" != http://* && "$PROXY_URL" != https://* ]]; then
+    PROXY_URL="http://${PROXY_URL}"
+fi
+PROXY_URL="${PROXY_URL%/}"
 
 command -v adb >/dev/null || die "ADB is not installed"
 command -v openssl >/dev/null || die "OpenSSL is not installed"
+command -v curl >/dev/null || die "curl is not installed"
+
+# --------------------- Fetch Certificate ---------------------
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+CERT_FILE="$TMP_DIR/cacert.der"
+FETCH_CANDIDATE="$TMP_DIR/candidate.der"
+
+cert_is_valid() {
+    local file="$1"
+    openssl x509 -in "$file" -inform DER -noout >/dev/null 2>&1 ||
+        openssl x509 -in "$file" -inform PEM -noout >/dev/null 2>&1
+}
+
+try_fetch() {
+    local url="$1"
+    local proxy="${2:-}"
+    local curl_args=(--silent --show-error --fail --location
+        --connect-timeout 5 --max-time 15 --output "$FETCH_CANDIDATE")
+
+    rm -f "$FETCH_CANDIDATE"
+    if [[ -n "$proxy" ]]; then
+        curl_args+=(--proxy "$proxy" --noproxy "")
+    fi
+
+    if curl "${curl_args[@]}" "$url" >/dev/null 2>&1 &&
+        [[ -s "$FETCH_CANDIDATE" ]] &&
+        cert_is_valid "$FETCH_CANDIDATE"; then
+        cp "$FETCH_CANDIDATE" "$CERT_FILE"
+        return 0
+    fi
+    return 1
+}
+
+log "Fetching CA certificate from proxy: ${PROXY_URL}..."
+
+if try_fetch "http://burp/cert" "$PROXY_URL"; then
+    :
+elif try_fetch "${PROXY_URL}/cacert.der"; then
+    :
+elif try_fetch "${PROXY_URL}/cert"; then
+    :
+else
+    die "Failed to fetch a valid CA certificate from ${PROXY_URL}"
+fi
+
+log "CA certificate fetched"
 
 # --------------------- Certificate Prep ----------------------
 
 log "Converting certificate to PEM..."
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
 if ! openssl x509 -inform DER -in "$CERT_FILE" \
     -out "$TMP_DIR/cert.pem" 2>/dev/null; then
     if ! openssl x509 -inform PEM -in "$CERT_FILE" \
         -out "$TMP_DIR/cert.pem" 2>/dev/null; then
-        die "Invalid certificate file: $CERT_FILE"
+        die "Invalid certificate fetched from proxy: $PROXY_URL"
     fi
 fi
 

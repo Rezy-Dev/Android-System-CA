@@ -1,6 +1,6 @@
 ## Description
 
-`systemcert_install.sh` installs a custom CA certificate, such as the Burp Suite CA, into the Android system certificate store over ADB.
+`systemcert_install.sh` fetches a CA certificate, such as the Burp Suite CA, from a local or remote proxy and installs it into the Android system certificate store over ADB.
 
 Android apps do not trust user installed CA certificates by default. If you want to intercept HTTPS traffic from apps that only trust system CAs, the custom CA must be added to the system certificate store with root access.
 
@@ -12,12 +12,12 @@ This script works around both problems with a temporary `tmpfs` mount and, on An
 
 ## How it is done
 
-1. Copy the certificate to a temporary directory.
+1. Fetch `cacert.der` from the proxy into a temporary directory. By default the proxy is `http://127.0.0.1:8080`. The script tries `http://burp/cert` through the proxy, then `<proxy>/cacert.der`, then `<proxy>/cert`.
 2. Convert it to PEM format.
 3. Calculate its Android compatible hash with `openssl x509 -subject_hash_old` and name it `<hash>.0`.
 4. Back up the existing system certificates into a temporary directory on the device.
 5. Mount `tmpfs` over `/system/etc/security/cacerts` to make the CA directory writable.
-6. Restore the original certificates and add the custom CA.
+6. Restore the original certificates and add the fetched CA.
 7. Fix ownership, permissions, and SELinux labels so Android accepts the files.
 8. On Android 14 and newer, bind mount the updated directory over `/apex/com.android.conscrypt/cacerts` in the shell, Zygote, and every running process mount namespace.
 9. Verify that the certificate is present in the active CA store and visible from Zygote.
@@ -25,23 +25,35 @@ This script works around both problems with a temporary `tmpfs` mount and, on An
 ## Requirements
 
 - `adb` with a connected device
+- A running proxy that serves its CA certificate, for example Burp Suite on `127.0.0.1:8080`
+- `curl` on the host
 - Root access through `adb root`, Magisk or SuperSU `su -c`, or AOSP `su 0`
 - `openssl` on the host
 - `nsenter` on the device for Android 14 and newer (normally provided by toybox)
 
 ## Usage
 
+Fetch the CA from the default proxy at `http://127.0.0.1:8080`:
+
 ```bash
-./systemcert_install.sh --file=/path/to/cacert.der
+./systemcert_install.sh
 ```
 
-DER and PEM encoded X.509 certificates are both accepted.
+Use a proxy running on another host or port:
+
+```bash
+./systemcert_install.sh --proxy=http://192.168.1.50:8080
+```
+
+The script no longer uses `--file`. Certificates are fetched from the proxy automatically. DER and PEM encoded X.509 certificates are both accepted.
 
 ## Output
 
 The script prints the certificate hash, target directory, and verification details. For example:
 
 ```text
+[+] Fetching CA certificate from proxy: http://127.0.0.1:8080...
+[+] CA certificate fetched
 [+] Certificate hash: 9a5ba575
 [+] Target directory: /apex/com.android.conscrypt/cacerts
 [+] System CA certificate successfully installed!
