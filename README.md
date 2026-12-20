@@ -1,5 +1,3 @@
-# Android System CA Certificate Installer
-
 ## Description
 
 `systemcert_install.sh` installs a custom CA certificate, such as the Burp Suite CA, into the Android system certificate store over ADB.
