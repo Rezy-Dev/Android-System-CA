@@ -9,10 +9,11 @@ set -Eeuo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly REMOTE_DIR="/data/local/tmp/systemcert"
-readonly BACKUP_DIR="${REMOTE_DIR}/backup"
+readonly SYSTEM_CACERTS="/system/etc/security/cacerts"
+readonly APEX_CACERTS="/apex/com.android.conscrypt/cacerts"
 
-TARGET="/system/etc/security/cacerts"
 CERT_FILE=""
+ROOT_MODE=""
 
 # ------------------------- Helpers ---------------------------
 
@@ -26,7 +27,7 @@ Usage:
   ${SCRIPT_NAME} --file=/path/to/cacert.der
 
 Options:
-  --file=PATH    DER certificate file
+  --file=PATH    DER (or PEM) certificate file
   --help         Show this help
 
 EOF
@@ -57,25 +58,27 @@ command -v openssl >/dev/null || die "OpenSSL is not installed"
 
 # --------------------- Certificate Prep ----------------------
 
-log "Converting DER certificate to PEM..."
+log "Converting certificate to PEM..."
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-openssl x509 \
-    -inform DER \
-    -in "$CERT_FILE" \
-    -out "$TMP_DIR/burp.pem" \
-    || die "Invalid DER certificate"
+if ! openssl x509 -inform DER -in "$CERT_FILE" \
+    -out "$TMP_DIR/cert.pem" 2>/dev/null; then
+    if ! openssl x509 -inform PEM -in "$CERT_FILE" \
+        -out "$TMP_DIR/cert.pem" 2>/dev/null; then
+        die "Invalid certificate file: $CERT_FILE"
+    fi
+fi
 
 HASH="$(openssl x509 \
-    -in "$TMP_DIR/burp.pem" \
+    -in "$TMP_DIR/cert.pem" \
     -subject_hash_old \
     -noout)"
 
 CERT_NAME="${HASH}.0"
 
-cp "$TMP_DIR/burp.pem" "$TMP_DIR/$CERT_NAME"
+cp "$TMP_DIR/cert.pem" "$TMP_DIR/$CERT_NAME"
 
 log "Certificate hash: $HASH"
 
@@ -85,28 +88,72 @@ adb get-state >/dev/null 2>&1 || die "No connected ADB device"
 
 log "Checking root access..."
 
-adb root >/dev/null 2>&1 || true
+device_is_root() {
+    adb shell id 2>/dev/null | tr -d '\r' | grep -q 'uid=0'
+}
 
-adb wait-for-device
+setup_root() {
+    # Some emulators / userdebug builds can run adbd as root directly.
+    if device_is_root; then
+        ROOT_MODE="direct"
+        return 0
+    fi
 
-ROOT_ID="$(adb shell su -c id 2>/dev/null | tr -d '\r')"
+    adb root >/dev/null 2>&1 || true
+    adb wait-for-device
 
-[[ "$ROOT_ID" == *"uid=0"* ]] || die "Root access unavailable"
+    if device_is_root; then
+        ROOT_MODE="direct"
+        return 0
+    fi
+
+    # Magisk / SuperSU style su: su -c 'command'
+    if adb shell 'su -c id' 2>/dev/null \
+        | tr -d '\r' | grep -q 'uid=0'; then
+        ROOT_MODE="su_c"
+        return 0
+    fi
+
+    # AOSP toybox su: su [USER [COMMAND...]]
+    if adb shell 'su 0 id' 2>/dev/null \
+        | tr -d '\r' | grep -q 'uid=0'; then
+        ROOT_MODE="su_0"
+        return 0
+    fi
+
+    return 1
+}
+
+setup_root || die "Root access unavailable (tried adb root, su -c, and su 0)"
 
 log "Root access confirmed"
+
+shell_quote() {
+    local s="$1"
+    s="${s//\'/\'\\\'\'}"
+    printf "'%s'" "$s"
+}
+
+run_root() {
+    local cmd="$1" quoted
+    quoted="$(shell_quote "$cmd")"
+
+    case "$ROOT_MODE" in
+        direct) adb shell "$cmd" ;;
+        su_c)   adb shell "su -c $quoted" ;;
+        su_0)   adb shell "su 0 sh -c $quoted" ;;
+        *)      die "Internal error: unknown root mode '$ROOT_MODE'" ;;
+    esac
+}
 
 # --------------------- Device Detection ----------------------
 
 log "Detecting Android CA directory..."
 
-if adb shell su -c \
-    'test -d /apex/com.android.conscrypt/cacerts' >/dev/null 2>&1; then
-    TARGET="/apex/com.android.conscrypt/cacerts"
-elif adb shell su -c \
-    'test -d /system/etc/security/cacerts' >/dev/null 2>&1; then
-    TARGET="/system/etc/security/cacerts"
+if run_root "test -d '$APEX_CACERTS'"; then
+    TARGET="$APEX_CACERTS"
 else
-    die "No recognized CA directory found"
+    TARGET="$SYSTEM_CACERTS"
 fi
 
 log "Target directory: $TARGET"
@@ -115,67 +162,152 @@ log "Target directory: $TARGET"
 
 log "Preparing remote directories..."
 
-adb shell su -c "mkdir -p '$BACKUP_DIR'"
+run_root "rm -rf '$REMOTE_DIR'" || die "Failed to clean remote directory"
+adb shell mkdir -p "$REMOTE_DIR" || die "Failed to create remote directory"
+adb push "$TMP_DIR/$CERT_NAME" "${REMOTE_DIR}/${CERT_NAME}" >/dev/null \
+    || die "Failed to push certificate"
 
-adb push "$TMP_DIR/$CERT_NAME" \
-    "${REMOTE_DIR}/${CERT_NAME}" >/dev/null
+DEVICE_SCRIPT="$TMP_DIR/install_on_device.sh"
 
-# --------------------- Backup Certificates ------------------
+cat > "$DEVICE_SCRIPT" <<'DEVICE_SCRIPT_EOF'
+#!/system/bin/sh
+set -eu
 
-log "Backing up existing system certificates..."
+CERT_NAME="$1"
+REMOTE_DIR="/data/local/tmp/systemcert"
+CERT_FILE="$REMOTE_DIR/$CERT_NAME"
+SYSTEM_CACERTS="/system/etc/security/cacerts"
+APEX_CACERTS="/apex/com.android.conscrypt/cacerts"
+BACKUP_DIR="$REMOTE_DIR/backup"
 
-adb shell su -c "
-    cp -a '$TARGET/.' '$BACKUP_DIR/' &&
-    test -n \"\$(ls -A '$BACKUP_DIR')\"
-" || die "Certificate backup failed"
+[ -f "$CERT_FILE" ] || {
+    echo "Certificate file not found: $CERT_FILE" >&2
+    exit 1
+}
+[ -d "$SYSTEM_CACERTS" ] || {
+    echo "System CA directory not found: $SYSTEM_CACERTS" >&2
+    exit 1
+}
 
-# --------------------- Mount tmpfs ---------------------------
+HAS_APEX=0
+if [ -d "$APEX_CACERTS" ]; then
+    SOURCE_DIR="$APEX_CACERTS"
+    HAS_APEX=1
+else
+    SOURCE_DIR="$SYSTEM_CACERTS"
+fi
 
-log "Mounting tmpfs overlay..."
+# Back up the certificates currently in use (outside the directory that
+# will be hidden by the tmpfs mount).
+echo "Backing up certificates from $SOURCE_DIR..."
+rm -rf "$BACKUP_DIR"
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+cp -a "$SOURCE_DIR"/. "$BACKUP_DIR"/
 
-adb shell su -c "
-    mount -t tmpfs -o mode=755 tmpfs '$TARGET'
-" || die "tmpfs mount failed"
+if [ -z "$(ls -A "$BACKUP_DIR")" ]; then
+    echo "Certificate backup failed (backup directory is empty)" >&2
+    exit 1
+fi
 
-# --------------------- Restore Certificates ------------------
+# Mount a writable in-memory filesystem over the system cert directory.
+echo "Mounting writable certificate store..."
+mount -t tmpfs -o mode=755 tmpfs "$SYSTEM_CACERTS"
 
-log "Restoring original certificates..."
+echo "Restoring certificates and installing $CERT_NAME..."
+cp -a "$BACKUP_DIR"/. "$SYSTEM_CACERTS"/
+cp "$CERT_FILE" "$SYSTEM_CACERTS/$CERT_NAME"
 
-adb shell su -c "
-    cp -a '$BACKUP_DIR/.' '$TARGET/'
-" || die "Failed to restore original certificates"
+# Match the ownership, permissions, and SELinux label of system certs.
+chown root:root "$SYSTEM_CACERTS" "$SYSTEM_CACERTS"/*
+chmod 755 "$SYSTEM_CACERTS"
+chmod 644 "$SYSTEM_CACERTS"/*
+chcon u:object_r:system_file:s0 "$SYSTEM_CACERTS"
+chcon u:object_r:system_file:s0 "$SYSTEM_CACERTS"/*
 
-# --------------------- Install Burp CA -----------------------
+# Android 14+ reads system CAs from the Conscrypt APEX, which lives in
+# per-process mount namespaces. Bind our updated cert store over it in
+# this namespace and in every existing process mount namespace (including
+# Zygote, so newly launched apps inherit it).
+if [ "$HAS_APEX" -eq 1 ]; then
+    echo "Injecting certificate store into mount namespaces..."
+    command -v nsenter >/dev/null 2>&1 || {
+        echo "nsenter is required to install into the Conscrypt APEX" >&2
+        exit 1
+    }
 
-log "Installing Burp CA certificate..."
+    mount --bind "$SYSTEM_CACERTS" "$APEX_CACERTS"
 
-adb shell su -c "
-    cp '${REMOTE_DIR}/${CERT_NAME}' '$TARGET/${CERT_NAME}' &&
-    chown root:root '$TARGET/${CERT_NAME}' &&
-    chmod 644 '$TARGET/${CERT_NAME}' &&
-    chcon u:object_r:system_file:s0 '$TARGET/${CERT_NAME}'
-" || die "Certificate installation failed"
+    SEEN_NS=" $(readlink /proc/self/ns/mnt) "
+    INJECTED=0
 
-# --------------------- Normalize Permissions -----------------
+    for proc_dir in /proc/[0-9]*; do
+        ns="$(readlink "$proc_dir/ns/mnt" 2>/dev/null || true)"
+        [ -n "$ns" ] || continue
+        pid="${proc_dir#/proc/}"
 
-log "Applying certificate permissions..."
+        case "$SEEN_NS" in
+            *" $ns "*) continue ;;
+        esac
+        SEEN_NS="$SEEN_NS$ns "
 
-adb shell su -c "
-    chown root:root '$TARGET'/* &&
-    chmod 644 '$TARGET'/* &&
-    chcon u:object_r:system_file:s0 '$TARGET'/*
-" || die "Permission configuration failed"
+        if nsenter --mount="$proc_dir/ns/mnt" -- \
+            test -d "$APEX_CACERTS" 2>/dev/null; then
+            if nsenter --mount="$proc_dir/ns/mnt" -- \
+                mount --bind "$SYSTEM_CACERTS" "$APEX_CACERTS" 2>/dev/null; then
+                INJECTED=$((INJECTED + 1))
+            else
+                echo "Warning: could not inject mount namespace of PID $pid" >&2
+            fi
+        fi
+    done
+
+    echo "Injected into $INJECTED process mount namespace(s)"
+fi
+
+# Verify the new certificate is present in the active CA store.
+[ -f "$SYSTEM_CACERTS/$CERT_NAME" ] || {
+    echo "Certificate missing from $SYSTEM_CACERTS" >&2
+    exit 1
+}
+
+if [ "$HAS_APEX" -eq 1 ]; then
+    [ -f "$APEX_CACERTS/$CERT_NAME" ] || {
+        echo "Certificate missing from $APEX_CACERTS" >&2
+        exit 1
+    }
+
+    for zygote_name in zygote zygote64; do
+        for zygote_pid in $(pidof "$zygote_name" 2>/dev/null || true); do
+            nsenter --mount="/proc/$zygote_pid/ns/mnt" -- \
+                test -f "$APEX_CACERTS/$CERT_NAME" || {
+                echo "Certificate not visible in $zygote_name (PID $zygote_pid)" >&2
+                exit 1
+            }
+        done
+    done
+fi
+
+echo "Device-side certificate installation complete."
+DEVICE_SCRIPT_EOF
+
+adb push "$DEVICE_SCRIPT" "${REMOTE_DIR}/install.sh" >/dev/null \
+    || die "Failed to push installation script"
+
+# --------------------- Install On Device ---------------------
+
+log "Installing system CA certificate..."
+run_root "sh '${REMOTE_DIR}/install.sh' '${CERT_NAME}'" \
+    || die "Certificate installation failed"
 
 # --------------------- Verification --------------------------
 
 log "Verifying installation..."
 
-adb shell su -c "
-    test -f '$TARGET/${CERT_NAME}' &&
-    ls -lZ '$TARGET/${CERT_NAME}'
-" || die "Certificate verification failed"
+run_root "test -f '${TARGET}/${CERT_NAME}' && ls -lZ '${TARGET}/${CERT_NAME}'" \
+    || die "Certificate verification failed"
 
-log "Burp CA successfully installed!"
+log "System CA certificate successfully installed!"
 log "Certificate: ${CERT_NAME}"
 log "Location: ${TARGET}"
-log "No reboot required for the temporary overlay."
+warn "The tmpfs overlay is temporary and will be lost after a reboot."
